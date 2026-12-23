@@ -1,0 +1,125 @@
+<!doctype html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=5, user-scalable=yes">
+<style>
+  body { margin: 0; padding: 8px; background: #fff; }
+  #paper svg { width: 100%; }
+  .abcjs-note.hl path, .abcjs-rest.hl path, .abcjs-note.hl { fill: #A194FE !important; }
+</style>
+<script src="abcjs-basic-min.js"></script>
+</head>
+<body>
+<div id="paper"></div>
+<script>
+let visualObj = null, synth = null, timing = null, paused = false, audioCtx = null, lastLine = -1, startTimer = null;
+
+function clearHl() { document.querySelectorAll('.hl').forEach(e => e.classList.remove('hl')); }
+
+function renderAbc(abc) {
+  stopMusic();
+  visualObj = ABCJS.renderAbc('paper', abc, { responsive: 'resize', add_classes: true, foregroundColor: '#161D35' })[0];
+}
+
+function measureOf(ev) {
+  for (const g of ev.elements) for (const el of g) {
+    const m = (el.getAttribute('class') || '').match(/abcjs-mm(\d+)/);
+    if (m) return parseInt(m[1]);
+  }
+  return (ev.line || 0) * 4 + (ev.measureNumber || 0);
+}
+
+async function playMusic(metronome, beats, autoScroll) {
+  try {
+    if (!visualObj) return;
+    if (synth && paused) {
+      await audioCtx.resume();
+      synth.resume(); timing.start(); paused = false;
+      Android.onStarted(); return;
+    }
+    stopMusic();
+    if (!ABCJS.synth.supportsAudio()) { Android.onError('Audio is not supported on this device'); return; }
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    await audioCtx.resume();
+    const options = {};
+    if (metronome) {
+      options.drum = 'd'.repeat(beats) + ' 76' + ' 77'.repeat(beats - 1) + ' 110' + ' 70'.repeat(beats - 1);
+      options.drumBars = 1;
+      options.drumIntro = 1;
+    }
+    synth = new ABCJS.synth.CreateSynth();
+    await synth.init({ audioContext: audioCtx, visualObj: visualObj, options: options });
+    await synth.prime();
+    lastLine = -1;
+    timing = new ABCJS.TimingCallbacks(visualObj, {
+      eventCallback: function (ev) {
+        clearHl();
+        if (!ev) { stopMusic(); Android.onEnded(); return; }
+        ev.elements.forEach(g => g.forEach(el => el.classList.add('hl')));
+        Android.onMeasure(measureOf(ev));
+        Android.onChars((ev.startCharArray || [ev.startChar]).join(','));
+        Android.onTime(ev.milliseconds || 0);
+        if (autoScroll && ev.line !== lastLine) {
+          lastLine = ev.line;
+          const el = ev.elements[0] && ev.elements[0][0];
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      }
+    });
+    synth.start();
+    const intro = metronome ? visualObj.millisecondsPerMeasure() : 0;
+    startTimer = setTimeout(function () { startTimer = null; timing.start(); }, intro);
+    Android.onStarted();
+  } catch (e) {
+    stopMusic();
+    Android.onError(navigator.onLine ? String(e && e.message ? e.message : e) : 'offline');
+  }
+}
+
+function pauseMusic() { if (synth) { synth.pause(); if (timing) timing.pause(); paused = true; } }
+
+function stopMusic() {
+  if (startTimer) { clearTimeout(startTimer); startTimer = null; }
+  if (synth) { try { synth.stop(); } catch (e) {} }
+  if (timing) timing.stop();
+  synth = null; timing = null; paused = false;
+  clearHl();
+}
+
+function exportMidi() {
+  if (!visualObj) return;
+  const m = ABCJS.synth.getMidiFile(visualObj, { midiOutputType: 'binary' });
+  const bytes = m[0] || m;
+  let s = '';
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+  Android.onMidi(btoa(s));
+}
+
+function exportPng() {
+  const svg = document.querySelector('#paper svg');
+  if (!svg) return;
+  const r = svg.getBoundingClientRect();
+  const clone = svg.cloneNode(true);
+  clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+  clone.setAttribute('width', r.width);
+  clone.setAttribute('height', r.height);
+  clone.removeAttribute('style');
+  clone.querySelectorAll('.hl').forEach(e => e.classList.remove('hl'));
+  const data = new XMLSerializer().serializeToString(clone);
+  const img = new Image();
+  img.onload = function () {
+    const s = 3, c = document.createElement('canvas');
+    c.width = r.width * s; c.height = r.height * s;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    ctx.scale(s, s);
+    ctx.drawImage(img, 0, 0, r.width, r.height);
+    Android.onPng(c.toDataURL('image/png').split(',')[1]);
+  };
+  img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(data);
+}
+
+Android.onReady();
+</script>
+</body>
+</html>
