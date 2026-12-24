@@ -38,9 +38,12 @@ import com.example.oculus.ui.components.Lightsaber
 import com.example.oculus.ui.theme.Base
 import com.example.oculus.ui.theme.Emphasis
 import com.example.oculus.ui.theme.Lighter
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.padding
 
 @Composable
-fun ScanningScreen(image: Bitmap) {
+fun ScanningScreen(image: Bitmap, onCancel: () -> Unit) {
     val bmp = remember(image) { image.asImageBitmap() }
     val t = rememberInfiniteTransition(label = "scan")
     val phase by t.animateFloat(0f, 1f, infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "saber")
@@ -63,6 +66,13 @@ fun ScanningScreen(image: Bitmap) {
             }
             Spacer(Modifier.height(12.dp))
             Text("Reading your sheet…", color = Lighter, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(28.dp))
+            Box(
+                Modifier.clip(CircleShape).border(1.5.dp, Base, CircleShape)
+                    .clickable(onClick = onCancel)
+                    .padding(horizontal = 28.dp, vertical = 10.dp),
+                contentAlignment = Alignment.Center
+            ) { Text("Cancel", color = Base, style = MaterialTheme.typography.titleMedium) }
         }
     }
 }

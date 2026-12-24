@@ -87,11 +87,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun analyze(img: Bitmap, page: Bitmap) {
         scanJob?.cancel()
         scanJob = viewModelScope.launch {
-//            if (!quota.tryConsume()) {
-//                messages.tryEmit("Daily limit reached (${ScanQuota.MAX} scans). Try again tomorrow.")
-//                return@launch
-//            }
-//            UNCOMMENT AFTER TESTING
+            if (!quota.tryConsume()) {
+                messages.tryEmit("Daily limit reached (${ScanQuota.MAX} scans). Try again tomorrow.")
+                return@launch
+            }
+//            COMMENT IF BLOCK ABOVE FOR TESTING
             screen = Screen.Scanning(img)
             try {
                 val score = gemini.analyze(page)
@@ -111,6 +111,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 val msg = e.message.orEmpty()
                 messages.tryEmit(
                     when {
+                        e is com.example.oculus.data.StalledException ->
+                            "Gemini stopped responding. Your scan wasn't used, so try again (fitting fewer lines in the frame helps)."
                         "503" in msg || "overloaded" in msg.lowercase() || "UNAVAILABLE" in msg ->
                             "Gemini is busy right now. Your scan wasn't used, so try again in a minute."
                         "429" in msg || "quota" in msg.lowercase() ->

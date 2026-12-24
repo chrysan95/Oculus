@@ -1,5 +1,8 @@
 package com.example.oculus.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -28,8 +31,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.shadow.Shadow
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -40,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.oculus.data.SavedScore
 import com.example.oculus.model.Score
+import com.example.oculus.model.Staff
 import com.example.oculus.music.NoteTokens
 import com.example.oculus.music.PitchUtils
 import com.example.oculus.music.Tok
@@ -99,7 +102,9 @@ fun TypeNotesScreen(
     val original = editing?.score
     val keyMode = original?.mode ?: "major"
     val staffList = original?.staves.orEmpty()
-    fun refOct(i: Int) = staffList.getOrNull(i)?.let { if (it.hand == "left" || it.clef == "bass") 3 else 4 } ?: 4
+    fun refOct(i: Int) = staffList.getOrNull(i)?.let {
+        if (it.hand == "left" || it.clef == "bass") 3 else 4
+    } ?: if (i == 1) 3 else 4
 
     var step by rememberSaveable { mutableIntStateOf(if (original != null) 3 else 0) }
     var mode by rememberSaveable { mutableStateOf(Mode.NUMBERS) }
@@ -110,8 +115,9 @@ fun TypeNotesScreen(
     var time by rememberSaveable { mutableStateOf(original?.timeSignature ?: "4/4") }
     var tempo by rememberSaveable { mutableStateOf((original?.tempoBpm ?: 100).toString()) }
 
+    var twoHands by rememberSaveable { mutableStateOf(staffList.size > 1) }
     val staffToks = remember {
-        List(maxOf(1, staffList.size)) { i ->
+        List(maxOf(2, staffList.size)) { i ->
             mutableStateListOf<Tok>().apply {
                 staffList.getOrNull(i)?.let { st ->
                     addAll(NoteTokens.fromText(TypedNotesWriter.write(st.measures, Mode.NUMBERS, key, keyMode, refOct(i)), true))
@@ -125,7 +131,10 @@ fun TypeNotesScreen(
     var showGuide by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var info by remember { mutableStateOf<String?>(null) }
-    val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+    val clipboard = remember(context) {
+        context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    }
     var lastHold by remember { mutableLongStateOf(0L) }
     var lastTyped by remember { mutableStateOf<Int?>(null) }
     var pAcc by remember { mutableIntStateOf(0) }
@@ -239,16 +248,33 @@ fun TypeNotesScreen(
             val bpm = (tempo.toIntOrNull() ?: 100).coerceIn(40, 220)
             val texts = staffToks.map { NoteTokens.toText(it, numbers) }
             if (original == null) {
-                TypedNotesParser.parse(texts[0], mode, key, time, bpm, title, composer)
+                val base = TypedNotesParser.parse(texts[0], mode, key, time, bpm, title, composer)
+                if (twoHands && texts[1].isNotBlank()) {
+                    val rightMeasures = TypedNotesParser.parseMeasures(texts[0], mode, key, keyMode, time, 4)
+                    val leftMeasures = TypedNotesParser.parseMeasures(texts[1], mode, key, keyMode, time, 3)
+                    base.copy(
+                        staves = listOf(
+                            Staff(hand = "right", clef = "treble", measures = rightMeasures),
+                            Staff(hand = "left", clef = "bass", measures = leftMeasures)
+                        )
+                    )
+                } else {
+                    base
+                }
             } else {
+                val updatedStaves = staffList.mapIndexed { i, st ->
+                    st.copy(measures = TypedNotesParser.parseMeasures(texts[i], mode, key, keyMode, time, refOct(i)))
+                } + if (staffList.size == 1 && twoHands && texts[1].isNotBlank()) {
+                    listOf(Staff("left", "bass", TypedNotesParser.parseMeasures(texts[1], mode, key, keyMode, time, 3)))
+                } else {
+                    emptyList()
+                }
                 original.copy(
                     piece = original.piece.copy(title = title.ifBlank { original.piece.title }, composer = composer),
                     key = key,
                     timeSignature = time,
                     tempoBpm = bpm,
-                    staves = staffList.mapIndexed { i, st ->
-                        st.copy(measures = TypedNotesParser.parseMeasures(texts[i], mode, key, keyMode, time, refOct(i)))
-                    }
+                    staves = updatedStaves
                 )
             }
         }.onSuccess(onSave).onFailure { error = it.message }
@@ -304,18 +330,47 @@ fun TypeNotesScreen(
                             modifier = Modifier.size(26.dp).clip(CircleShape).clickable { showGuide = true }
                         )
                     }
-                    if (staffList.size > 1) {
-                        Row(Modifier.padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            staffList.forEachIndexed { i, st ->
+                    Row(
+                        Modifier.padding(top = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (twoHands) {
+                            val count = maxOf(2, staffList.size)
+                            for (i in 0 until count) {
+                                val label = staffList.getOrNull(i)?.hand?.let {
+                                    when (it) { "right" -> "Right hand"; "left" -> "Left hand"; else -> "Staff ${i + 1}" }
+                                } ?: if (i == 0) "Right hand" else "Left hand"
                                 FilterChip(
                                     selected = staffIdx == i,
                                     onClick = { staffIdx = i; cursor = staffToks[i].size; lastTyped = null; clearPending() },
-                                    label = { Text(when (st.hand) { "right" -> "Right hand"; "left" -> "Left hand"; else -> "Staff ${i + 1}" }) },
+                                    label = { Text(label) },
                                     colors = FilterChipDefaults.filterChipColors(
                                         selectedContainerColor = Base, selectedLabelColor = Color.White, labelColor = Lighter
                                     )
                                 )
                             }
+                            FilterChip(
+                                selected = false,
+                                onClick = {
+                                    twoHands = false
+                                    staffToks[1].clear()
+                                    staffIdx = 0
+                                    cursor = staffToks[0].size
+                                    lastTyped = null
+                                    clearPending()
+                                },
+                                label = { Text("Remove left hand") },
+                                colors = FilterChipDefaults.filterChipColors(labelColor = Color(0xFFFF8A8A)),
+                                border = FilterChipDefaults.filterChipBorder(enabled = true, selected = false, borderColor = Color(0xFFFF8A8A))
+                            )
+                        } else {
+                            FilterChip(
+                                selected = false,
+                                onClick = { twoHands = true; staffIdx = 1; cursor = staffToks[1].size; lastTyped = null; clearPending() },
+                                label = { Text("+ Add left hand") },
+                                colors = FilterChipDefaults.filterChipColors(labelColor = Lighter)
+                            )
                         }
                     }
                     // Copy / paste through the system clipboard (plain text like "1 2 3 4 | 5 6 - -")
@@ -325,14 +380,15 @@ fun TypeNotesScreen(
                             if (text.isBlank()) {
                                 error = "Nothing to copy yet"
                             } else {
-                                clipboard.setText(AnnotatedString(text))
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Oculus notes", text))
                                 error = null
                                 info = "Notes copied"
                             }
                         }
                         ClipChip("Paste", Icons.Rounded.ContentPaste) {
                             val toks = staffToks[staffIdx]
-                            val parsed = NoteTokens.fromText(clipboard.getText()?.text.orEmpty(), numbers)
+                            val clipText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                            val parsed = NoteTokens.fromText(clipText, numbers)
                             if (parsed.isEmpty()) {
                                 info = null
                                 error = if (numbers) "No 1 2 3 notes found in the clipboard" else "No A B C notes found in the clipboard"

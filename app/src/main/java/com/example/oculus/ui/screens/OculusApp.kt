@@ -80,7 +80,7 @@ fun OculusApp(vm: MainViewModel) {
                 onError = { vm.messages.tryEmit(it) },
                 onTyped = vm::submitTyped
             )
-            is Screen.Scanning -> ScanningScreen(s.image)
+            is Screen.Scanning -> ScanningScreen(s.image, onCancel = { vm.back() })
             is Screen.Result -> key(s.saved.id) {
                 ResultScreen(
                     saved = s.saved,

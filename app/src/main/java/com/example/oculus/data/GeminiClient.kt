@@ -11,6 +11,7 @@ import com.example.oculus.model.Staff
 import com.example.oculus.model.Term
 import com.example.oculus.music.PitchUtils
 import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.GenerativeBackend
 import com.google.firebase.ai.type.QuotaExceededException
@@ -24,9 +25,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 
 /** What Gemini sends back: one short string per bar, e.g. "C4q E4e F#4e G4h". */
@@ -53,10 +59,16 @@ private data class CScore(
     val terms: List<List<String>> = emptyList()
 )
 
+/** Gemini stopped sending text (stuck), as opposed to just being slow. */
+class StalledException(message: String) : Exception(message)
+
 class GeminiClient {
     companion object {
-        // Tried in order if a model is overloaded (503) or rate-limited (429)
-        val MODELS = listOf("gemini-3.6-flash", "gemini-3.1-flash-lite", "gemini-3.8-flash")
+        const val FIRST_CHUNK_MS = 150_000L          // thinking happens before the first text arrives (under Firebase's 180s cap)
+        const val FALLBACK_FIRST_CHUNK_MS = 90_000L  // shorter wait for fallback models so total wait stays reasonable
+        const val IDLE_MS = 30_000L                  // once text is flowing, a 30s silence means it's stuck
+        // Tried in order if a model is overloaded (503), rate-limited (429), or stalls
+        val MODELS = listOf("gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.1-flash-lite")
     }
 
     private val json = Json {
@@ -65,29 +77,34 @@ class GeminiClient {
         isLenient = true
     }
 
-    private fun buildModel(modelName: String) =
-        Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-            modelName = modelName,
-            generationConfig = generationConfig {
-                // Keep default temperature (1.0) for Gemini 3.x to prevent looping
-                responseMimeType = "application/json"
-                maxOutputTokens = 32768 // thinking counts toward this, so leave room
-                thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
-            },
-            systemInstruction = content { text(Prompts.SYSTEM) }
-        )
+    private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
+
+    private fun getModel(modelName: String): GenerativeModel =
+        modelCache.getOrPut(modelName) {
+            Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                modelName = modelName,
+                generationConfig = generationConfig {
+                    // Keep default temperature (1.0) for Gemini 3.x to prevent looping
+                    responseMimeType = "application/json"
+                    maxOutputTokens = 32768 // thinking counts toward this, so leave room
+                    thinkingConfig = thinkingConfig { thinkingLevel = ThinkingLevel.LOW }
+                },
+                systemInstruction = content { text(Prompts.SYSTEM) }
+            )
+        }
 
     suspend fun analyze(page: Bitmap): Score = coroutineScope {
         val startedAll = System.currentTimeMillis()
         val strips = withContext(Dispatchers.Default) {
             PageSplitter.split(page, maxStrips = 2)
         }
-        Log.d("Oculus", "Scanning in ${strips.size} part(s) with${MODELS.first()}")
+        Log.d("Oculus", "Scanning in ${strips.size} part(s) starting with${MODELS.first()}")
 
         if (strips.size == 1) {
             val score = readPart(
-                strips[0],
-                "Read every bar in this sheet music (at most 24 bars per staff)."
+                bitmap = strips[0],
+                instruction = "Read every bar in this sheet music (at most 24 bars per staff).",
+                partLabel = "1/1"
             ).toScore()
             Log.d("Oculus", "Total scan: ${System.currentTimeMillis() - startedAll}ms")
             return@coroutineScope score
@@ -101,14 +118,16 @@ class GeminiClient {
                     } else {
                         "This image is part ${i + 1} of${strips.size} of the same page, continuing below the previous part. Leave title \"\" and bpm 100. If each system has two staves (piano grand staff), return BOTH staves (hand \"right\" treble AND hand \"left\" bass) with the exact same number of bars—do NOT skip the left hand."
                     }
-                    readPart(strip, hint)
+                    readPart(strip, hint, partLabel = "${i + 1}/${strips.size}")
                 }
             }
         }.awaitAll()
 
         val ok = results.mapNotNull { it.getOrNull() }
         if (ok.isEmpty() || results[0].isFailure) {
-            throw results.first { it.isFailure }.exceptionOrNull()!!
+            val firstFail = results.indexOfFirst { it.isFailure }
+            Log.e("Oculus", "Part ${firstFail + 1}/${strips.size} failed", results[firstFail].exceptionOrNull())
+            throw results[firstFail].exceptionOrNull()!!
         }
         if (ok.size < results.size) {
             Log.w("Oculus", "${results.size - ok.size} part(s) failed; showing the rest")
@@ -118,47 +137,101 @@ class GeminiClient {
         merged
     }
 
-    private suspend fun readPart(bitmap: Bitmap, instruction: String): CScore = withContext(Dispatchers.IO) {
+    private suspend fun readPart(
+        bitmap: Bitmap,
+        instruction: String,
+        partLabel: String
+    ): CScore = withContext(Dispatchers.IO) {
         val prompt = content {
             image(bitmap)
             text(instruction)
         }
         var lastError: Exception? = null
-        for (modelName in MODELS) {
-            val model = buildModel(modelName)
+        for ((attempt, modelName) in MODELS.withIndex()) {
+            val model = getModel(modelName)
             val started = System.currentTimeMillis()
-            var firstChunk = -1L
-            val raw = StringBuilder()
+            val lastChunk = AtomicLong(started)
+            val gotFirst = AtomicBoolean(false)
+            val firstLimit = if (attempt == 0) FIRST_CHUNK_MS else FALLBACK_FIRST_CHUNK_MS
+            val raw = StringBuilder(2048)
+
             try {
-                model.generateContentStream(prompt).collect { chunk ->
-                    if (firstChunk < 0) firstChunk = System.currentTimeMillis() - started
-                    raw.append(chunk.text.orEmpty())
+                coroutineScope {
+                    // Watchdog: fails the request only if no new text arrives for too long
+                    val watchdog = launch {
+                        while (isActive) {
+                            delay(1000.milliseconds)
+                            val limit = if (gotFirst.get()) IDLE_MS else firstLimit
+                            if (System.currentTimeMillis() - lastChunk.get() > limit) {
+                                throw StalledException(
+                                    if (gotFirst.get()) "Gemini stopped sending text for ${IDLE_MS / 1000}s"
+                                    else "Gemini didn't start answering within ${firstLimit / 1000}s"
+                                )
+                            }
+                        }
+                    }
+                    try {
+                        model.generateContentStream(prompt).collect { chunk ->
+                            if (gotFirst.compareAndSet(false, true)) {
+                                Log.d(
+                                    "Oculus",
+                                    "Gemini [$partLabel|$modelName]: first chunk after${System.currentTimeMillis() - started}ms"
+                                )
+                            }
+                            lastChunk.set(System.currentTimeMillis())
+                            raw.append(chunk.text.orEmpty())
+                        }
+                    } finally {
+                        watchdog.cancel()
+                    }
                 }
+
                 Log.d(
                     "Oculus",
-                    "Gemini [$modelName]: first chunk${firstChunk}ms, total ${System.currentTimeMillis() - started}ms,${raw.length} chars"
+                    "Gemini [$partLabel/vert{}$modelName]: done in ${System.currentTimeMillis() - started}ms,${raw.length} chars"
                 )
-                val clean = raw.toString()
-                    .trim()
-                    .removePrefix("```json")
-                    .removePrefix("```")
-                    .removeSuffix("```")
-                    .trim()
+                val clean = extractJson(raw.toString())
                 if (clean.isEmpty()) error("Empty response")
                 val decoded = json.decodeFromString(CScore.serializer(), clean)
-                Log.d("Oculus", "Gemini [$modelName] parsed: staves=${decoded.staves.map { "${it.hand}:${it.bars.size}" }}")
+                Log.d(
+                    "Oculus",
+                    "Gemini [$partLabel|$modelName] parsed: staves=${decoded.staves.map { "${it.hand}:${it.bars.size}" }}"
+                )
                 return@withContext decoded
+            } catch (e: StalledException) {
+                Log.w("Oculus", "Gemini [$partLabel/vert{}$modelName] stalled after ${System.currentTimeMillis() - started}ms:${e.message}")
+                lastError = e
             } catch (e: ServerException) {
-                Log.w("Oculus", "Gemini [$modelName] overloaded after ${System.currentTimeMillis() - started}ms: ${e.message}")
+                Log.w("Oculus", "Gemini [$partLabel/vert{}$modelName] overloaded after ${System.currentTimeMillis() - started}ms:${e.message}")
                 lastError = e
                 delay(1500L.milliseconds)
             } catch (e: QuotaExceededException) {
-                Log.w("Oculus", "Gemini [$modelName] quota hit after ${System.currentTimeMillis() - started}ms: ${e.message}")
+                Log.w("Oculus", "Gemini [$partLabel/vert{}$modelName] quota hit after ${System.currentTimeMillis() - started}ms:${e.message}")
                 lastError = e
                 delay(1000L.milliseconds)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(
+                    "Oculus",
+                    "Gemini [$partLabel / $modelName] error after ${System.currentTimeMillis() - started}ms: ${e::class.simpleName}: ${e.message}",
+                    e
+                )
+                throw e
             }
         }
         throw lastError ?: error("All Gemini models failed")
+    }
+
+    private fun extractJson(raw: String): String {
+        val clean = raw.trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+        val start = clean.indexOf('{')
+        val end = clean.lastIndexOf('}')
+        return if (start >= 0 && end > start) clean.substring(start, end + 1) else clean
     }
 
     private fun mergeParts(parts: List<CScore>): CScore {

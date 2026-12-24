@@ -116,8 +116,8 @@ fun CameraScreen(remaining: Int, nav: NavActions, onImage: (Bitmap) -> Unit, onE
     DisposableEffect(Unit) {
         onDispose { runCatching { ProcessCameraProvider.getInstance(ctx).get().unbindAll() } }
     }
-//    val canScan = remaining > 0 UNCOMMENT AFTER TESTING
-    val canScan = true
+    val canScan = remaining > 0
+//    val canScan = true UNCOMMENT FOR TESTING
 
     // Resizable scan frame (view pixels)
     var viewSize by remember { mutableStateOf(IntSize.Zero) }
