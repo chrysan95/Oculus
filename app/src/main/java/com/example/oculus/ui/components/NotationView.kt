@@ -2,6 +2,7 @@ package com.example.oculus.ui.components
 
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -37,7 +38,6 @@ import com.example.oculus.ui.theme.Base
 import com.example.oculus.ui.theme.Emphasis
 import com.example.oculus.ui.theme.Lighter
 import com.example.oculus.ui.theme.TextSoft
-import android.graphics.Path
 
 fun Modifier.pinchToZoom(onZoom: (Float) -> Unit): Modifier = pointerInput(Unit) {
     awaitEachGesture {
@@ -118,7 +118,35 @@ class NotationLayout(
     private val pad = unit * 0.8f
     private val contentW = width - 2 * pad
     private val count = staves.maxOfOrNull { it.measures.size } ?: 0
-    private val mPad = unit * 0.45f
+    private val mPad = unit * 0.52f
+
+    // Initialize paints before measuring spans so beatW reflects real glyph widths
+    private val ink = Emphasis.toArgb()
+    private val muted = TextSoft.toArgb()
+    private val noteTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+
+    private fun text(size: Float, color: Int, tf: Typeface?, align: Paint.Align = Paint.Align.CENTER) =
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = size
+            this.color = color
+            textAlign = align
+            typeface = tf
+        }
+
+    private val digitP = text(unit, ink, noteTf)
+    private val accP = text(unit * 0.60f, ink, noteTf)
+    private val smallP = text(unit * 0.45f, ink, noteTf)
+    private val accentP = text(unit * 0.5f, Base.toArgb(), noteTf)
+    private val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink }
+    private val beamP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; strokeWidth = unit * 0.07f }
+    private val tieP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ink
+        style = Paint.Style.STROKE
+        strokeWidth = unit * 0.06f
+    }
+    private val barP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; strokeWidth = unit * 0.05f }
+    private val endP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; strokeWidth = unit * 0.16f }
+    private val hlP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Lighter.toArgb() }
 
     private val spans: List<List<List<Span>>> = staves.map { st ->
         (0 until count).map { m -> st.measures.getOrNull(m)?.let { spansOf(it) } ?: emptyList() }
@@ -140,17 +168,32 @@ class NotationLayout(
         return out
     }
 
-    // Per-measure size: beats used (pickup bars stay short) and space per beat (more for eighths / sixteenths)
+    // Actual horizontal width needed for [acc][main][sub/dot] plus breathing room
+    private fun cellWidth(cell: Cell): Float {
+        val mainW = digitP.measureText(cell.main)
+        val accW = if (cell.acc.isNotEmpty()) accP.measureText(cell.acc) + unit * 0.06f else 0f
+        val subW = if (cell.sub.isNotEmpty()) smallP.measureText(cell.sub) + unit * 0.05f else 0f
+        val dotW = if (cell.dot) unit * 0.26f else 0f
+        return accW + mainW + maxOf(subW, dotW) + unit * 0.28f
+    }
+
+    // Per-measure size: beats used and px/beat wide enough for the tightest note + accidental + octave
     private val measureBeats = FloatArray(count) { m ->
         spans.maxOfOrNull { s -> s[m].lastOrNull()?.let { it.start + it.len } ?: 0f } ?: 0f
     }
     private val beatW = FloatArray(count) { m ->
-        val shortest = spans.flatMap { it[m] }.minOfOrNull { it.base } ?: 1f
-        unit * when {
-            shortest <= 0.25f -> 2.4f
-            shortest <= 0.5f -> 1.7f
-            else -> 1.25f
+        val allSpans = spans.flatMap { it[m] }
+        val shortest = allSpans.minOfOrNull { it.base } ?: 1f
+        val baseBw = unit * when {
+            shortest <= 0.25f -> 2.8f
+            shortest <= 0.5f -> 1.9f
+            else -> 1.35f
         }
+        val neededBw = allSpans.maxOfOrNull { s ->
+            val w = s.cell?.let { cellWidth(it) } ?: (digitP.measureText("-") + unit * 0.2f)
+            w / s.base.coerceAtLeast(0.125f)
+        } ?: baseBw
+        maxOf(baseBw, neededBw)
     }
     private val natural = FloatArray(count) { m ->
         if (measureBeats[m] <= 0f) unit * 2f else measureBeats[m] * beatW[m] + 2 * mPad
@@ -201,33 +244,6 @@ class NotationLayout(
 
     fun lineTop(line: Int) = firstTop + line * (systemH + systemGap)
     fun lineOfMeasure(m: Int) = if (m in 0 until count) lineOf[m] else 0
-
-    private val ink = Emphasis.toArgb()
-    private val muted = TextSoft.toArgb()
-    private val noteTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-
-    private fun text(size: Float, color: Int, tf: Typeface?, align: Paint.Align = Paint.Align.CENTER) =
-        Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            textSize = size
-            this.color = color
-            textAlign = align
-            typeface = tf
-        }
-
-    private val digitP = text(unit, ink, noteTf)
-    private val accP = text(unit * 0.75f, ink, noteTf)
-    private val smallP = text(unit * 0.45f, ink, noteTf)
-    private val accentP = text(unit * 0.5f, Base.toArgb(), noteTf)
-    private val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink }
-    private val beamP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; strokeWidth = unit * 0.07f }
-    private val tieP = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = ink
-        style = Paint.Style.STROKE
-        strokeWidth = unit * 0.06f
-    }
-    private val barP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; strokeWidth = unit * 0.05f }
-    private val endP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ink; strokeWidth = unit * 0.16f }
-    private val hlP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Lighter.toArgb() }
 
     fun draw(c: Canvas, highlight: Int = -1, playingNotes: Set<String> = emptySet()) {
         var y = pad
@@ -327,18 +343,34 @@ class NotationLayout(
                 return@forEachIndexed
             }
 
-            c.drawText(cell.main, cx, baseline, digitP)
-            val half = digitP.measureText(cell.main) / 2
-            if (cell.acc.isNotEmpty()) {
-                val aw = accP.measureText(cell.acc)
-                c.drawText(cell.acc, cx - half - aw / 2 - unit * 0.04f, baseline, accP)
-            }
-            if (cell.sub.isNotEmpty()) c.drawText(cell.sub, cx + half + unit * 0.2f, baseline + unit * 0.08f, smallP)
-            if (cell.dot) c.drawCircle(cx + half + unit * 0.28f, baseline - unit * 0.34f, unit * 0.075f, dotP)
+            // Center the full [acc][main][sub/dot] group inside its horizontal slot
+            val mainW = digitP.measureText(cell.main)
+            val aw = if (cell.acc.isNotEmpty()) accP.measureText(cell.acc) else 0f
+            val accW = if (cell.acc.isNotEmpty()) aw + unit * 0.06f else 0f
+            val sw = if (cell.sub.isNotEmpty()) smallP.measureText(cell.sub) else 0f
+            val subW = if (cell.sub.isNotEmpty()) sw + unit * 0.05f else 0f
+            val dotW = if (cell.dot) unit * 0.26f else 0f
+            val totalW = accW + mainW + maxOf(subW, dotW)
 
-            for (k in 0 until cell.up) c.drawCircle(cx, baseline - unit * 0.98f - k * unit * 0.24f, unit * 0.075f, dotP)
+            val groupLeft = cx - totalW / 2f
+            val mainCx = groupLeft + accW + mainW / 2f
+
+            if (cell.acc.isNotEmpty()) {
+                c.drawText(cell.acc, groupLeft + aw / 2f, baseline - unit * 0.06f, accP)
+            }
+            c.drawText(cell.main, mainCx, baseline, digitP)
+            if (cell.sub.isNotEmpty()) {
+                c.drawText(cell.sub, mainCx + mainW / 2f + unit * 0.05f + sw / 2f, baseline + unit * 0.06f, smallP)
+            }
+            if (cell.dot) {
+                c.drawCircle(mainCx + mainW / 2f + unit * 0.16f, baseline - unit * 0.34f, unit * 0.07f, dotP)
+            }
+
+            for (k in 0 until cell.up) {
+                c.drawCircle(mainCx, baseline - unit * 0.98f - k * unit * 0.24f, unit * 0.075f, dotP)
+            }
             cell.chord.take(2).forEachIndexed { k, ch ->
-                c.drawText(ch, cx, baseline - unit * 1.05f - cell.up * unit * 0.24f - k * unit * 0.45f, smallP)
+                c.drawText(ch, mainCx, baseline - unit * 1.05f - cell.up * unit * 0.24f - k * unit * 0.45f, smallP)
             }
 
             // Tie: arc from this note to the next note (or to the bar line if it continues into the next bar)
@@ -350,8 +382,8 @@ class NotationLayout(
                 } ?: (mx + (mPad + (list.last().start + list.last().len) * bw) * scale)
                 val y = baseline - unit * 1.0f
                 val path = Path().apply {
-                    moveTo(cx + unit * 0.1f, y)
-                    quadTo((cx + endX) / 2, y - unit * 0.45f, endX - unit * 0.1f, y)
+                    moveTo(mainCx + unit * 0.1f, y)
+                    quadTo((mainCx + endX) / 2, y - unit * 0.45f, endX - unit * 0.1f, y)
                 }
                 c.drawPath(path, tieP)
             }
@@ -367,7 +399,9 @@ class NotationLayout(
             }
 
             val downStart = baseline + unit * 0.32f + cell.underlines * unit * 0.18f
-            for (k in 0 until cell.down) c.drawCircle(cx, downStart + k * unit * 0.24f, unit * 0.075f, dotP)
+            for (k in 0 until cell.down) {
+                c.drawCircle(mainCx, downStart + k * unit * 0.24f, unit * 0.075f, dotP)
+            }
         }
     }
 }

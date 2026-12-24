@@ -60,7 +60,7 @@ import com.example.oculus.ui.components.WheelPicker
 import com.example.oculus.ui.theme.*
 
 private val KEYS = listOf("C", "G", "D", "A", "E", "B", "F#", "F", "Bb", "Eb", "Ab", "Db")
-private val TIMES = listOf("2/4", "3/4", "4/4", "6/8")
+private val TIMES = listOf("2/4", "3/4", "4/4", "2/2", "3/8", "6/8", "9/8", "12/8", "5/4")
 
 private val NUMBER_GUIDE = listOf(
     "1–7" to "Notes (scale degrees)",
